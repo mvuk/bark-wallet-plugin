@@ -487,4 +487,148 @@ mod tests {
         .unwrap();
         assert_eq!(receive.state, ReceiveState::HtlcsReady);
     }
+
+    use crate::test_server::{Reply, serve};
+
+    const TOKEN: &str = "s3cret-token";
+
+    fn client(url: &str, timeout: Duration) -> HttpBarkd {
+        HttpBarkd::new(
+            url,
+            TOKEN.into(),
+            timeout,
+            timeout,
+            Duration::from_millis(50),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_token_and_the_shapes_barkd_expects() {
+        let server = serve(vec![
+            Reply::json(200, serde_json::json!({"spendable_sat": 7, "needs_refresh_sat": 0})),
+            Reply::json(200, serde_json::json!({"gross_amount_sat": 122, "fee_sat": 20, "net_amount_sat": 102, "vtxos_spent": []})),
+            Reply::json(200, serde_json::json!({"invoice": "lntbs1"})),
+            Reply::json(200, serde_json::json!({"message": "ok", "payment_hash": "aa"})),
+            Reply::json(200, serde_json::json!({"payment_hash": "aa", "state": "paid"})),
+            Reply::json(200, serde_json::json!([])),
+        ])
+        .await;
+        let api = client(&server.url, Duration::from_secs(5));
+        assert_eq!(api.balance().await.unwrap().spendable_sat, 7);
+        assert_eq!(api.lightning_pay_fee_sat(102).await.unwrap(), 20);
+        assert_eq!(
+            api.create_invoice(3, "mesh-llm", 600).await.unwrap(),
+            "lntbs1"
+        );
+        api.pay("lntbs1", None).await.unwrap();
+        assert_eq!(api.send("aa").await.unwrap().state, SendState::Paid);
+        assert!(api.history().await.unwrap().is_empty());
+
+        let requests = server.requests();
+        let targets: Vec<_> = requests
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.target))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "GET /api/v1/wallet/balance",
+                "GET /api/v1/fees/lightning/pay?amount_sat=102",
+                "POST /api/v1/lightning/receives/invoice",
+                "POST /api/v1/lightning/pay",
+                "GET /api/v1/lightning/sends/aa",
+                "GET /api/v1/history",
+            ]
+        );
+        for request in &requests {
+            assert_eq!(
+                request.authorization.as_deref(),
+                Some("Bearer s3cret-token")
+            );
+        }
+        let invoice: serde_json::Value = serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(invoice["amount_sat"], 3);
+        assert_eq!(invoice["expiry_secs"], 600);
+        assert_eq!(invoice["description"], "mesh-llm");
+        let pay: serde_json::Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(pay["destination"], "lntbs1");
+        assert!(pay["amount_sat"].is_null());
+    }
+
+    #[tokio::test]
+    async fn status_codes_keep_the_money_moved_distinction() {
+        let server = serve(vec![
+            Reply::json(400, serde_json::json!({"message": "insufficient funds"})),
+            Reply::json(401, serde_json::json!({"message": "bad token"})),
+            Reply::json(
+                404,
+                serde_json::json!({"message": "no such receive", "resources": []}),
+            ),
+            Reply::json(500, serde_json::json!({"message": "server failed"})),
+            Reply::raw(200, "not json"),
+        ])
+        .await;
+        let api = client(&server.url, Duration::from_secs(5));
+        let refused = api.pay("lntbs1", None).await.unwrap_err();
+        assert_eq!(refused.kind, ApiErrorKind::InvalidRequest);
+        assert_eq!(refused.message, "insufficient funds");
+        assert_eq!(api.balance().await.unwrap_err().kind, ApiErrorKind::Auth);
+        assert_eq!(api.receive("aa").await.unwrap(), None);
+        assert_eq!(
+            api.pay("lntbs1", None).await.unwrap_err().kind,
+            ApiErrorKind::Uncertain
+        );
+        assert_eq!(
+            api.history().await.unwrap_err().kind,
+            ApiErrorKind::Uncertain
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_or_absent_barkd_is_uncertain_and_never_leaks_the_token() {
+        let server = serve(vec![
+            Reply::json(200, serde_json::json!({"message": "ok"})).slow(Duration::from_millis(500)),
+        ])
+        .await;
+        let error = client(&server.url, Duration::from_millis(100))
+            .pay("lntbs1", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Uncertain);
+        assert!(!error.to_string().contains(TOKEN), "{error}");
+
+        let unreachable = client("http://127.0.0.1:9", Duration::from_secs(2))
+            .balance()
+            .await
+            .unwrap_err();
+        assert_eq!(unreachable.kind, ApiErrorKind::Uncertain);
+        assert!(!unreachable.to_string().contains(TOKEN), "{unreachable}");
+    }
+
+    #[tokio::test]
+    async fn long_polls_pass_the_cursor_and_a_quiet_wallet_means_resync() {
+        let server = serve(vec![
+            Reply::json(200, serde_json::json!({
+                "notifications": [{"type": "movement-created", "movement": movement("bark.lightning_receive", Some("bb"))}],
+                "last_pushed_at": "2026-11-26T18:00:01Z",
+            })),
+            Reply::json(200, serde_json::json!({"notifications": [], "last_pushed_at": null}))
+                .slow(Duration::from_secs(3)),
+        ])
+        .await;
+        let api = client(&server.url, Duration::from_millis(200));
+        let woke = api.wait(Some("2026-11-26T18:00:00+00:00")).await.unwrap();
+        assert_eq!(woke.payment_hashes, ["bb"]);
+        assert_eq!(woke.last_pushed_at.as_deref(), Some("2026-11-26T18:00:01Z"));
+        let quiet = api.wait(None).await.unwrap();
+        assert!(quiet.resync);
+
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].target,
+            "/api/v1/notifications/wait?since=2026-11-26T18%3A00%3A00%2B00%3A00"
+        );
+        assert_eq!(requests[1].target, "/api/v1/notifications/wait");
+    }
 }

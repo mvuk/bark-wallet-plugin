@@ -13,6 +13,8 @@ mod args;
 mod barkd;
 mod index;
 mod provider;
+#[cfg(test)]
+mod test_server;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -119,6 +121,72 @@ mod tests {
         let plugin = wallet_plugin(PLUGIN_NAME, VERSION, BarkBackend { args });
         let manifest = plugin.manifest().unwrap();
         assert_eq!(manifest.capabilities, ["wallet.v1"]);
+    }
+
+    use crate::test_server::{Reply, serve};
+
+    fn backend(url: &str, token_file: &Path) -> BarkBackend {
+        BarkBackend {
+            args: PluginArgs::parse_from_args([
+                "--barkd-url".to_owned(),
+                url.to_owned(),
+                "--token-file".to_owned(),
+                token_file.display().to_string(),
+            ])
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn open_pins_the_fingerprint_and_reports_the_network() {
+        let server = serve(vec![
+            Reply::json(200, serde_json::json!({"fingerprint": "3828e3f7"})),
+            Reply::json(
+                200,
+                serde_json::json!({"network": "bitcoin", "server_pubkey": "02"}),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("auth_token");
+        std::fs::write(&token, "s3cret").unwrap();
+        let opened = backend(&server.url, &token)
+            .open(&dir.path().join("wallet"))
+            .await
+            .unwrap();
+        assert_eq!(opened.identity.wallet_id, "3828e3f7");
+        assert_eq!(opened.identity.provider, "bark");
+        assert_eq!(opened.identity.network, "mainnet");
+        assert!(!opened.created);
+        assert!(!opened.features.amountless_invoices);
+        let requests = server.requests();
+        assert_eq!(requests[0].target, "/api/v1/wallet");
+        assert_eq!(requests[1].target, "/api/v1/wallet/ark-info");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.authorization.as_deref() == Some("Bearer s3cret"))
+        );
+    }
+
+    #[tokio::test]
+    async fn open_without_a_wallet_says_how_to_make_one() {
+        let server = serve(vec![Reply::json(
+            200,
+            serde_json::json!({"fingerprint": null}),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("auth_token");
+        std::fs::write(&token, "s3cret").unwrap();
+        let error = backend(&server.url, &token)
+            .open(dir.path())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("bark create"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
     }
 
     #[test]

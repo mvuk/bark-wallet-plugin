@@ -78,6 +78,9 @@ struct FakeBarkd {
     on_pay: Mutex<Option<Movement>>,
     /// History after the next long poll, to drive waits.
     after_wait: Mutex<Option<Vec<Movement>>>,
+    /// Errors returned by the next `history` calls before answering.
+    history_errors: Mutex<VecDeque<ApiError>>,
+    fee_error: Mutex<Option<ApiError>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -103,6 +106,9 @@ impl BarkdApi for FakeBarkd {
     }
     async fn lightning_pay_fee_sat(&self, _: u64) -> ApiResult<u64> {
         self.call("fee");
+        if let Some(error) = self.fee_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(*self.fee_sat.lock().unwrap())
     }
     async fn create_invoice(&self, amount_sat: u64, _: &str, _: u32) -> ApiResult<String> {
@@ -135,6 +141,9 @@ impl BarkdApi for FakeBarkd {
         Ok(self.receives.lock().unwrap().get(payment_hash).cloned())
     }
     async fn history(&self) -> ApiResult<Vec<Movement>> {
+        if let Some(error) = self.history_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         Ok(self.history.lock().unwrap().clone())
     }
     async fn wait(&self, _: Option<&str>) -> ApiResult<Notifications> {
@@ -388,4 +397,260 @@ async fn unknown_hashes_are_unknown_and_history_lists_lightning_only() {
     assert!(listed[0].inbound, "newest first");
     assert_eq!(listed[1].fee_msat, 20_000);
     assert_eq!(wallet.balance().await.unwrap().spendable_msat, 42_000);
+}
+
+fn amountless_bolt11(number: u8) -> String {
+    let secret = SecretKey::from_slice(&[7; 32]).unwrap();
+    InvoiceBuilder::new(Currency::Signet)
+        .description("test".into())
+        .payment_hash(PaymentHash([number; 32]))
+        .payment_secret(PaymentSecret([42; 32]))
+        .current_timestamp()
+        .expiry_time(std::time::Duration::from_secs(3600))
+        .min_final_cltv_expiry_delta(144)
+        .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &secret))
+        .unwrap()
+        .to_string()
+}
+
+fn wallet_error(message: &str) -> ApiError {
+    ApiError {
+        kind: ApiErrorKind::Auth,
+        message: message.into(),
+    }
+}
+
+#[tokio::test]
+async fn amountless_invoice_is_paid_with_the_host_amount() {
+    let fake = Arc::new(FakeBarkd::default());
+    let (wallet, _dir) = provider(Arc::clone(&fake));
+    let invoice = Invoice::parse(&amountless_bolt11(20)).unwrap();
+    wallet.pay(&invoice, 7_000, 100_000).await.unwrap();
+    assert!(fake.calls().contains(&"pay Some(7)".to_string()));
+}
+
+#[tokio::test]
+async fn refusals_before_sending_are_not_submitted() {
+    let fake = Arc::new(FakeBarkd::default());
+    let (wallet, _dir) = provider(Arc::clone(&fake));
+
+    // Amount differs from the invoice.
+    let error = wallet
+        .pay(&invoice(21, 10_000), 9_000, 100_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PayError::NotSubmitted(_)), "{error}");
+
+    // Tampered metadata.
+    let mut tampered = invoice(22, 10_000);
+    tampered.amount_msat = Some(1_000);
+    let error = wallet.pay(&tampered, 1_000, 100_000).await.unwrap_err();
+    assert!(matches!(error, PayError::NotSubmitted(_)), "{error}");
+
+    // The fee quote fails.
+    *fake.fee_error.lock().unwrap() = Some(ApiError::uncertain("down"));
+    let error = wallet
+        .pay(&invoice(23, 10_000), 10_000, 100_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PayError::NotSubmitted(_)), "{error}");
+
+    // The idempotency lookup fails.
+    fake.history_errors
+        .lock()
+        .unwrap()
+        .push_back(ApiError::uncertain("down"));
+    let error = wallet
+        .pay(&invoice(24, 10_000), 10_000, 100_000)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PayError::NotSubmitted(_)), "{error}");
+
+    assert!(!fake.calls().iter().any(|call| call.starts_with("pay")));
+}
+
+#[tokio::test]
+async fn an_expired_invoice_is_never_paid() {
+    let fake = Arc::new(FakeBarkd::default());
+    let (wallet, _dir) = provider(Arc::clone(&fake));
+    let mut expired = invoice(25, 10_000);
+    expired.expires_at_ms = 1;
+    assert!(matches!(
+        wallet.pay(&expired, 10_000, 100_000).await,
+        Err(PayError::NotSubmitted(_))
+    ));
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_payment_is_recorded_durably_before_it_is_submitted() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.pay_results
+        .lock()
+        .unwrap()
+        .push_back(Err(ApiError::uncertain("timed out")));
+    let dir = tempfile::tempdir().unwrap();
+    let index = Arc::new(InvoiceIndex::open(dir.path()).unwrap());
+    let wallet = BarkProvider::new(
+        Arc::clone(&fake) as Arc<dyn BarkdApi>,
+        index,
+        Timing::default(),
+    );
+    let paying = invoice(26, 10_000);
+    assert!(matches!(
+        wallet.pay(&paying, 10_000, 100_000).await,
+        Err(PayError::Uncertain(_))
+    ));
+    let reopened = InvoiceIndex::open(dir.path()).unwrap();
+    let entry = reopened.get(&paying.payment_hash).unwrap();
+    assert!(!entry.inbound);
+    assert_eq!(entry.amount_msat, Some(10_000));
+}
+
+#[tokio::test]
+async fn an_accepted_payment_without_a_record_yet_is_in_flight() {
+    let fake = Arc::new(FakeBarkd::default());
+    let (wallet, _dir) = provider(Arc::clone(&fake));
+    let paid = wallet
+        .pay(&invoice(27, 10_000), 10_000, 100_000)
+        .await
+        .unwrap();
+    assert_eq!(paid.status, PaymentStatus::Pending);
+    assert_eq!(paid.amount_msat, 10_000);
+    assert!(!paid.inbound);
+}
+
+#[tokio::test]
+async fn created_invoice_must_honor_the_amount() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.invoices
+        .lock()
+        .unwrap()
+        .push_back(bolt11(28, 4_000, 600));
+    let (wallet, _dir) = provider(fake);
+    let error = wallet.create_invoice(Some(3_000), 600).await.unwrap_err();
+    assert!(error.to_string().contains("different amount"), "{error}");
+}
+
+#[tokio::test]
+async fn expired_unpaid_invoices_end_as_failed() {
+    let fake = Arc::new(FakeBarkd::default());
+    let dir = tempfile::tempdir().unwrap();
+    let index = Arc::new(InvoiceIndex::open(dir.path()).unwrap());
+    let now = mesh_llm_wallet::now_ms();
+    index
+        .insert(
+            &hash(29),
+            IssuedInvoice {
+                created_at_ms: now - 10 * EXPIRY_GRACE_MS,
+                expires_at_ms: now - 5 * EXPIRY_GRACE_MS,
+                amount_msat: Some(1_000),
+                inbound: true,
+            },
+            now,
+        )
+        .unwrap();
+    let wallet = BarkProvider::new(
+        Arc::clone(&fake) as Arc<dyn BarkdApi>,
+        index,
+        Timing::default(),
+    );
+    let failed = wallet.wait_for_payment(&hash(29)).await.unwrap();
+    assert_eq!(failed.status, PaymentStatus::Failed);
+    assert_eq!(failed.status_msg.as_deref(), Some("expired"));
+
+    // barkd still awaiting payment on an expired invoice: failed too.
+    fake.receives.lock().unwrap().insert(
+        hash(29),
+        ReceiveInfo {
+            payment_hash: hash(29),
+            state: ReceiveState::AwaitingPayment,
+            amount_sat: 1,
+            settled_at: None,
+        },
+    );
+    let failed = wallet.lookup(&hash(29)).await.unwrap().unwrap();
+    assert_eq!(failed.status, PaymentStatus::Failed);
+}
+
+#[tokio::test]
+async fn failed_and_canceled_sends_are_failed() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.history.lock().unwrap().extend([
+        movement(
+            30,
+            "bark.lightning_send",
+            &hash(30),
+            -5,
+            0,
+            MovementStatus::Failed,
+        ),
+        movement(
+            31,
+            "bark.lightning_send",
+            &hash(31),
+            -5,
+            0,
+            MovementStatus::Canceled,
+        ),
+    ]);
+    let (wallet, _dir) = provider(fake);
+    for number in [30, 31] {
+        let payment = wallet.lookup(&hash(number)).await.unwrap().unwrap();
+        assert_eq!(payment.status, PaymentStatus::Failed);
+        assert!(payment.settled_at_ms.is_some());
+    }
+}
+
+#[tokio::test]
+async fn settlement_wait_rides_out_transport_errors() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.history.lock().unwrap().push(movement(
+        32,
+        "bark.lightning_send",
+        &hash(32),
+        -5,
+        0,
+        MovementStatus::Successful,
+    ));
+    fake.history_errors.lock().unwrap().extend([
+        ApiError::uncertain("connection refused"),
+        ApiError::uncertain("connection refused"),
+    ]);
+    let (wallet, _dir) = provider(fake);
+    let done = wallet.wait_for_payment(&hash(32)).await.unwrap();
+    assert_eq!(done.status, PaymentStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn settlement_wait_stops_on_a_wallet_error() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.history_errors
+        .lock()
+        .unwrap()
+        .push_back(wallet_error("token refused"));
+    let (wallet, _dir) = provider(fake);
+    let error = wallet.wait_for_payment(&hash(33)).await.unwrap_err();
+    assert!(error.to_string().contains("token refused"), "{error}");
+}
+
+#[tokio::test]
+async fn transactions_respect_the_limit() {
+    let fake = Arc::new(FakeBarkd::default());
+    fake.history.lock().unwrap().extend((1..=5).map(|id| {
+        movement(
+            id,
+            "bark.lightning_send",
+            &hash(id as u8),
+            -1,
+            0,
+            MovementStatus::Successful,
+        )
+    }));
+    let (wallet, _dir) = provider(fake);
+    assert!(wallet.transactions(0).await.is_err());
+    assert!(wallet.transactions(1001).await.is_err());
+    let two = wallet.transactions(2).await.unwrap();
+    assert_eq!(two.len(), 2);
+    assert!(two[0].created_at_ms >= two[1].created_at_ms);
 }

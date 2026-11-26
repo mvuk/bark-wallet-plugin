@@ -16,7 +16,7 @@ Bark as a wallet behind mesh-llm's `pay-lightning`, interoperable with every oth
       notifications)
 - [x] `wallet.v1` provider: whole sats, fee checked before paying, idempotent pay by payment hash,
       receive "claiming" signal, durable index of issued and paid invoices
-- [x] Unit tests against a scripted barkd; host install and protocol tests
+- [x] 39 tests: provider rules against a scripted barkd, HTTP transport against an in-process fake barkd, open/identity, invoice index, args, host install and protocol
 - [ ] Two-node run on signet against a live barkd on each node (needs `pay-lightning` to accept test
       networks)
 - [ ] Upstream to `ln-payments-plugin`: a test-network setting, and a fee allowance that covers an Ark
