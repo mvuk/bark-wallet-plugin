@@ -10,7 +10,10 @@ Bark way (Ark transfers, boarding, Lightning) and spend from the same balance in
 
 The wallet runs in barkd; the plugin reaches it over barkd's REST API on localhost and never holds keys.
 
-> Status: early. Works against barkd 0.9. See [ROADMAP.md](ROADMAP.md) for the Ark-native side.
+> **Status:** Lightning payments in mesh-llm are supported now. **Ark payments inside the mesh are
+> coming soon** (see [ROADMAP.md](ROADMAP.md)). Today Ark is how you fund the wallet and pay other Bark
+> wallets directly; inside the mesh, the wallet pays and gets paid over Lightning. Early; works against
+> barkd 0.9.
 
 ## Install
 
