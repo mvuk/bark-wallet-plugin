@@ -1,0 +1,36 @@
+[package]
+name = "mesh-wallet-bark"
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+description = "Bark (Ark) wallet plugin for mesh-llm (wallet.v1), external plugin and reusable library"
+repository = "https://github.com/mvuk/bark-wallet-plugin"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+# barkd reports times as RFC 3339 with an offset.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
+mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm", rev = "60697c61755b7280c22d3ab9d9bcf5b663e8ae3b" }
+mesh-llm-wallet = { git = "https://github.com/Mesh-LLM/mesh-llm", rev = "60697c61755b7280c22d3ab9d9bcf5b663e8ae3b", features = ["plugin-server"] }
+# barkd's REST API on localhost: plain HTTP, no TLS stack needed.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+bitcoin = { version = "0.32", features = ["secp-recovery"] }
+flate2 = "1"
+lightning-invoice = { version = "0.35.0-rc1", features = ["std"] }
+mesh-llm-plugin-manager = { git = "https://github.com/Mesh-LLM/mesh-llm", rev = "60697c61755b7280c22d3ab9d9bcf5b663e8ae3b" }
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[[bin]]
+name = "bark-wallet"
+path = "src/main.rs"
